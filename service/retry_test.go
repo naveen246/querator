@@ -994,7 +994,15 @@ func testExpiredDeadlineRetry(t *testing.T, setup NewStorageFunc, tearDown func(
 					}},
 				}))
 
-				lease := leaseOne(t, ctx, c, queueName)
+				var leaseResponse pb.QueueLeaseResponse
+				require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+					ClientId:       random.String("client-", 10),
+					RequestTimeout: "3s",
+					QueueName:      queueName,
+					BatchSize:      1,
+				}, &leaseResponse))
+				require.Len(t, leaseResponse.Items, 1)
+				lease := leaseResponse.Items[0]
 				require.Equal(t, ref, lease.Reference)
 
 				// Let the item expire while its lease remains valid.
@@ -1017,7 +1025,7 @@ func testExpiredDeadlineRetry(t *testing.T, setup NewStorageFunc, tearDown func(
 				}
 				require.NoError(t, c.QueueRetry(ctx, &pb.QueueRetryRequest{
 					QueueName: queueName,
-					Partition: lease.Partition,
+					Partition: leaseResponse.Partition,
 					Items:     []*pb.QueueRetryItem{retryItem},
 				}))
 
@@ -1030,14 +1038,14 @@ func testExpiredDeadlineRetry(t *testing.T, setup NewStorageFunc, tearDown func(
 						Call: func() {
 							leaseErr = c.QueueLease(ctx, &pb.QueueLeaseRequest{
 								ClientId:       random.String("client-", 10),
-								RequestTimeout: "10ms",
+								RequestTimeout: "50ms",
 								QueueName:      queueName,
 								BatchSize:      1,
 							}, &nextLease)
 						},
 						While: func() {
 							require.NoError(t, untilLeaseClientWaiting(t, c, queueName, 1))
-							now.Advance(20 * clock.Millisecond)
+							now.Advance(60 * clock.Millisecond)
 						},
 					}.run()
 					require.Error(t, leaseErr)

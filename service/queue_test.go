@@ -4747,7 +4747,15 @@ func testQueue(t *testing.T, setup NewStorageFunc, tearDown func()) {
 					}},
 				}))
 
-				lease := leaseOne(t, ctx, c, queueName)
+				var leaseResponse pb.QueueLeaseResponse
+				require.NoError(t, c.QueueLease(ctx, &pb.QueueLeaseRequest{
+					ClientId:       random.String("client-", 10),
+					RequestTimeout: "3s",
+					QueueName:      queueName,
+					BatchSize:      1,
+				}, &leaseResponse))
+				require.Len(t, leaseResponse.Items, 1)
+				lease := leaseResponse.Items[0]
 				require.Equal(t, ref, lease.Reference)
 
 				// The expiry deadline passes while the consumer still owns a valid lease.
@@ -4765,7 +4773,7 @@ func testQueue(t *testing.T, setup NewStorageFunc, tearDown func()) {
 				if tc.complete {
 					require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
 						QueueName:      queueName,
-						Partition:      lease.Partition,
+						Partition:      leaseResponse.Partition,
 						RequestTimeout: "5s",
 						Ids:            []string{lease.Id},
 					}))
