@@ -929,6 +929,154 @@ func testRetry(t *testing.T, setup NewStorageFunc, tearDown func()) {
 			assert.Equal(t, duh.CodeBadRequest, e.Code())
 		})
 	})
+
+	testExpiredDeadlineRetry(t, setup, tearDown)
+}
+
+func testExpiredDeadlineRetry(t *testing.T, setup NewStorageFunc, tearDown func()) {
+	t.Helper()
+
+	t.Run("ExpiredDeadlineRetryExpiresBeforeNextLease", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			withDLQ   bool
+			scheduled bool
+		}{
+			{name: "immediateWithoutDLQ"},
+			{name: "immediateWithDLQ", withDLQ: true},
+			{name: "scheduledWithoutDLQ", scheduled: true},
+			{name: "scheduledWithDLQ", withDLQ: true, scheduled: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				now := clock.NewProvider()
+				now.Freeze(clock.Now().UTC())
+				defer now.UnFreeze()
+
+				queueName := random.String("queue-", 10)
+				dlqName := ""
+				d := newDaemon(t, 60*clock.Second, svc.Config{
+					StorageConfig: setup(),
+					Clock:         now,
+				})
+				defer func() {
+					d.Shutdown(t)
+					tearDown()
+				}()
+				c, ctx := d.MustClient(), d.Context()
+
+				if tc.withDLQ {
+					dlqName = random.String("dlq-", 10)
+					createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+						QueueName:           dlqName,
+						LeaseTimeout:        "1m0s",
+						ExpireTimeout:       "24h0m0s",
+						RequestedPartitions: 1,
+					})
+				}
+
+				createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+					QueueName:           queueName,
+					LeaseTimeout:        "5m0s",
+					ExpireTimeout:       "2m0s",
+					RequestedPartitions: 1,
+					DeadQueue:           dlqName,
+				})
+
+				ref := random.String("ref-", 10)
+				require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+					QueueName:      queueName,
+					RequestTimeout: "1m",
+					Items: []*pb.QueueProduceItem{{
+						Reference: ref,
+						Encoding:  "test-encoding",
+						Kind:      "expire-deadline-retry-test",
+						Bytes:     []byte("retry after the expiry deadline"),
+					}},
+				}))
+
+				lease := leaseOne(t, ctx, c, queueName)
+				require.Equal(t, ref, lease.Reference)
+
+				// Let the item expire while its lease remains valid.
+				now.Advance(3 * clock.Minute)
+				waitForLifecycleRun(t, ctx, c, queueName)
+
+				var source pb.StorageItemsListResponse
+				require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &source, nil))
+				item := findInStorageList(ref, &source)
+				require.NotNil(t, item)
+				assert.True(t, item.IsLeased)
+				assert.True(t, item.ExpireDeadline.AsTime().Before(now.Now()))
+				assert.True(t, item.LeaseDeadline.AsTime().After(now.Now()))
+
+				// Retrying releases the lease, so lifecycle must expire the item before it can
+				// be leased again.
+				retryItem := &pb.QueueRetryItem{Id: lease.Id}
+				if tc.scheduled {
+					retryItem.RetryAt = timestamppb.New(now.Now().Add(clock.Minute))
+				}
+				require.NoError(t, c.QueueRetry(ctx, &pb.QueueRetryRequest{
+					QueueName: queueName,
+					Partition: lease.Partition,
+					Items:     []*pb.QueueRetryItem{retryItem},
+				}))
+
+				// The expired item must not be delivered again while lifecycle is pending.
+				// This checks the ordering race between the retry request and a subsequent lease.
+				if !tc.scheduled {
+					var nextLease pb.QueueLeaseResponse
+					var leaseErr error
+					backgroundCall{
+						Call: func() {
+							leaseErr = c.QueueLease(ctx, &pb.QueueLeaseRequest{
+								ClientId:       random.String("client-", 10),
+								RequestTimeout: "10ms",
+								QueueName:      queueName,
+								BatchSize:      1,
+							}, &nextLease)
+						},
+						While: func() {
+							require.NoError(t, untilLeaseClientWaiting(t, c, queueName, 1))
+							now.Advance(20 * clock.Millisecond)
+						},
+					}.run()
+					require.Error(t, leaseErr)
+					require.Empty(t, nextLease.Items)
+					var e duh.Error
+					require.True(t, errors.As(leaseErr, &e))
+					assert.Equal(t, duh.CodeRetryRequest, e.Code())
+				}
+
+				if tc.scheduled {
+					require.Eventually(t, func() bool {
+						var scheduled pb.StorageItemsListResponse
+						if err := c.StorageScheduledList(ctx, queueName, 0, &scheduled, nil); err != nil {
+							return false
+						}
+						return len(scheduled.Items) == 1
+					}, 5*clock.Second, 20*clock.Millisecond)
+					now.Advance(2 * clock.Minute)
+				}
+
+				require.Eventually(t, func() bool {
+					if err := c.StorageItemsList(ctx, queueName, 0, &source, nil); err != nil {
+						return false
+					}
+					if findInStorageList(ref, &source) != nil {
+						return false
+					}
+					if !tc.withDLQ {
+						return true
+					}
+					var dlq pb.StorageItemsListResponse
+					if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+						return false
+					}
+					return findInStorageList(ref, &dlq) != nil
+				}, 10*clock.Second, 20*clock.Millisecond)
+			})
+		}
+	})
 }
 
 // retryWhilePaused sends every request at once and calls unpause while they wait in the

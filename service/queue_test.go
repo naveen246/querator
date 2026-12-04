@@ -1920,6 +1920,7 @@ func testQueue(t *testing.T, setup NewStorageFunc, tearDown func()) {
 					Reference:      "C",
 				},
 				{ExpireDeadline: expire, Reference: "D"},
+				{Reference: "E"},
 			},
 		}, &res))
 
@@ -1927,11 +1928,12 @@ func testQueue(t *testing.T, setup NewStorageFunc, tearDown func()) {
 			ClientId:       random.String("client-", 10),
 			RequestTimeout: "5s",
 			QueueName:      queueName,
-			BatchSize:      3,
+			BatchSize:      4,
 		}, &lease))
-		require.Len(t, lease.Items, 2)
+		require.Len(t, lease.Items, 3)
 		assert.Equal(t, "B", lease.Items[0].Reference)
 		assert.Equal(t, "D", lease.Items[1].Reference)
+		assert.Equal(t, "E", lease.Items[2].Reference)
 	})
 
 	t.Run("QueueReload", func(t *testing.T) {
@@ -4686,6 +4688,112 @@ func testQueue(t *testing.T, setup NewStorageFunc, tearDown func()) {
 			require.NoError(t, err)
 		})
 
+	})
+
+	t.Run("ExpireDeadlineDoesNotInvalidateActiveLease", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			withDLQ  bool
+			complete bool
+		}{
+			{name: "completedWhileLeaseIsActive", complete: true},
+			{name: "expiresAfterLeaseWithoutDLQ"},
+			{name: "expiresAfterLeaseWithDLQ", withDLQ: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				now := clock.NewProvider()
+				now.Freeze(clock.Now().UTC())
+				defer now.UnFreeze()
+
+				queueName := random.String("queue-", 10)
+				dlqName := ""
+				d := newDaemon(t, 60*clock.Second, svc.Config{
+					StorageConfig: setup(),
+					Clock:         now,
+				})
+				defer func() {
+					d.Shutdown(t)
+					tearDown()
+				}()
+				c, ctx := d.MustClient(), d.Context()
+
+				if tc.withDLQ {
+					dlqName = random.String("dlq-", 10)
+					createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+						QueueName:           dlqName,
+						LeaseTimeout:        "1m0s",
+						ExpireTimeout:       "24h0m0s",
+						RequestedPartitions: 1,
+					})
+				}
+
+				createQueueAndWait(t, ctx, c, &pb.QueueInfo{
+					QueueName:           queueName,
+					LeaseTimeout:        "5m0s",
+					ExpireTimeout:       "2m0s",
+					RequestedPartitions: 1,
+					DeadQueue:           dlqName,
+				})
+
+				ref := random.String("ref-", 10)
+				require.NoError(t, c.QueueProduce(ctx, &pb.QueueProduceRequest{
+					QueueName:      queueName,
+					RequestTimeout: "1m",
+					Items: []*pb.QueueProduceItem{{
+						Reference: ref,
+						Encoding:  "test-encoding",
+						Kind:      "expire-deadline-test",
+						Bytes:     []byte("expire deadline must not end an active lease"),
+					}},
+				}))
+
+				lease := leaseOne(t, ctx, c, queueName)
+				require.Equal(t, ref, lease.Reference)
+
+				// The expiry deadline passes while the consumer still owns a valid lease.
+				now.Advance(3 * clock.Minute)
+				waitForLifecycleRun(t, ctx, c, queueName)
+
+				var source pb.StorageItemsListResponse
+				require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &source, nil))
+				item := findInStorageList(ref, &source)
+				require.NotNil(t, item)
+				assert.True(t, item.IsLeased)
+				assert.True(t, item.ExpireDeadline.AsTime().Before(now.Now()))
+				assert.True(t, item.LeaseDeadline.AsTime().After(now.Now()))
+
+				if tc.complete {
+					require.NoError(t, c.QueueComplete(ctx, &pb.QueueCompleteRequest{
+						QueueName:      queueName,
+						Partition:      lease.Partition,
+						RequestTimeout: "5s",
+						Ids:            []string{lease.Id},
+					}))
+					require.NoError(t, c.StorageItemsList(ctx, queueName, 0, &source, nil))
+					assert.Nil(t, findInStorageList(ref, &source))
+					return
+				}
+
+				// The lifecycle may process expiry only after the lease itself expires.
+				now.Advance(3 * clock.Minute)
+				require.Eventually(t, func() bool {
+					if err := c.StorageItemsList(ctx, queueName, 0, &source, nil); err != nil {
+						return false
+					}
+					if findInStorageList(ref, &source) != nil {
+						return false
+					}
+					if !tc.withDLQ {
+						return true
+					}
+					var dlq pb.StorageItemsListResponse
+					if err := c.StorageItemsList(ctx, dlqName, 0, &dlq, nil); err != nil {
+						return false
+					}
+					return findInStorageList(ref, &dlq) != nil
+				}, 10*clock.Second, 20*clock.Millisecond)
+			})
+		}
 	})
 
 	t.Run("LifecycleMissedWork", func(t *testing.T) {
